@@ -42,7 +42,9 @@ export class AuthGuard implements CanActivate {
     let payload: JwtPayload;
 
     try {
-      payload = jwt.verify(token, this.configService.get('JWT_SECRET') as string) as JwtPayload;
+      payload = jwt.verify(token, this.configService.get('JWT_SECRET') as string, {
+        algorithms: ['HS256'],
+      }) as JwtPayload;
     } catch {
       throw new UnauthorizedException('Invalid or expired token');
     }

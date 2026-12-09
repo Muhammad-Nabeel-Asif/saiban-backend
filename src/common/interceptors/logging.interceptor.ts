@@ -14,8 +14,9 @@ export class LoggingInterceptor implements NestInterceptor {
     // Log incoming request
     this.logger.log(`→ ${method} ${url}`);
 
-    // Log request body for POST/PATCH/PUT (excluding sensitive fields)
-    if (['POST', 'PATCH', 'PUT'].includes(method)) {
+    // Log request body for POST/PATCH/PUT (never log auth route bodies)
+    const isAuthRoute = url.startsWith('/api/auth') || url.startsWith('/auth');
+    if (['POST', 'PATCH', 'PUT'].includes(method) && !isAuthRoute) {
       const sanitizedBody = this.sanitizeBody(body);
       this.logger.debug(`Request Body: ${JSON.stringify(sanitizedBody)}`);
     }
@@ -42,15 +43,23 @@ export class LoggingInterceptor implements NestInterceptor {
     );
   }
 
-  private sanitizeBody(body: any): any {
-    if (!body) return body;
+  private sanitizeBody(body: unknown): unknown {
+    if (Array.isArray(body)) {
+      return body.map((item) => this.sanitizeBody(item));
+    }
 
-    const sensitiveFields = ['password', 'token', 'secret', 'authorization'];
-    const sanitized = { ...body };
+    if (!body || typeof body !== 'object') {
+      return body;
+    }
 
-    for (const field of sensitiveFields) {
-      if (sanitized[field]) {
-        sanitized[field] = '***REDACTED***';
+    const sensitiveKeyPattern = /pass|token|secret|auth|cookie|key/i;
+    const sanitized: Record<string, unknown> = {};
+
+    for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
+      if (sensitiveKeyPattern.test(key)) {
+        sanitized[key] = '***REDACTED***';
+      } else {
+        sanitized[key] = this.sanitizeBody(value);
       }
     }
 

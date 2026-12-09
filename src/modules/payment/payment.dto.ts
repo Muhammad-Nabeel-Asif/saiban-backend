@@ -1,19 +1,18 @@
-import { IsEnum, IsNotEmpty, IsNumber, IsOptional, IsPositive, IsString } from 'class-validator';
+import { IsEnum, IsMongoId, IsNotEmpty, IsNumber, IsOptional, IsString, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PaymentMethod } from '../../schemas/schema.types';
 
 export class CreatePaymentDto {
-  @IsString()
-  @IsNotEmpty()
+  @IsMongoId()
   customerId: string;
 
   @IsOptional()
-  @IsString()
+  @IsMongoId()
   orderId?: string;
 
   @Type(() => Number)
   @IsNumber()
-  @IsPositive()
+  @Min(0.01)
   amount: number;
 
   @IsEnum(PaymentMethod)

@@ -12,7 +12,7 @@ export class User extends Document {
   @Prop({ required: true })
   password: string;
 
-  @Prop({ default: 'admin' })
+  @Prop({ default: 'staff' })
   role: string;
 
   @Prop({ default: true })

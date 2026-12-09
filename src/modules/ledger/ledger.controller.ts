@@ -1,16 +1,13 @@
-import {
-  Controller,
-  DefaultValuePipe,
-  Get,
-  Param,
-  ParseIntPipe,
-  Query,
-  UseGuards,
-} from '@nestjs/common';
+import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
 import { LedgerService } from './ledger.service';
 import { AuthGuard } from '../../guards/jwt-auth.guard';
 import { CurrentUserId } from '../../decorators/current-user.decorator';
-import { GetDateRangeReportDto } from './ledger.dto';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
+import {
+  AllLedgerEntriesQueryDto,
+  GetDateRangeReportDto,
+  LedgerEntriesQueryDto,
+} from './ledger.dto';
 
 @Controller('ledger')
 @UseGuards(AuthGuard)
@@ -20,7 +17,7 @@ export class LedgerController {
   @Get('customer/:customerId/balance')
   async getCustomerBalance(
     @CurrentUserId() userId: string,
-    @Param('customerId') customerId: string,
+    @Param('customerId', ParseObjectIdPipe) customerId: string,
   ) {
     return this.ledgerService.getCustomerBalance(userId, customerId);
   }
@@ -28,38 +25,31 @@ export class LedgerController {
   @Get('customer/:customerId/entries')
   async getCustomerLedgerEntries(
     @CurrentUserId() userId: string,
-    @Param('customerId') customerId: string,
-    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
-    @Query('limit', new DefaultValuePipe(10), ParseIntPipe) limit: number,
-    @Query('startDate') startDate?: string,
-    @Query('endDate') endDate?: string,
+    @Param('customerId', ParseObjectIdPipe) customerId: string,
+    @Query() query: LedgerEntriesQueryDto,
   ) {
     return this.ledgerService.getCustomerLedgerEntries(
       userId,
       customerId,
-      page,
-      limit,
-      startDate ? new Date(startDate) : undefined,
-      endDate ? new Date(endDate) : undefined,
+      query.page,
+      query.limit,
+      query.startDate ? new Date(query.startDate) : undefined,
+      query.endDate ? new Date(query.endDate) : undefined,
     );
   }
 
   @Get('entries')
   async getAllLedgerEntries(
     @CurrentUserId() userId: string,
-    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
-    @Query('limit', new DefaultValuePipe(10), ParseIntPipe) limit: number,
-    @Query('customerId') customerId?: string,
-    @Query('startDate') startDate?: string,
-    @Query('endDate') endDate?: string,
+    @Query() query: AllLedgerEntriesQueryDto,
   ) {
     return this.ledgerService.getAllLedgerEntries(
       userId,
-      page,
-      limit,
-      customerId,
-      startDate ? new Date(startDate) : undefined,
-      endDate ? new Date(endDate) : undefined,
+      query.page,
+      query.limit,
+      query.customerId,
+      query.startDate ? new Date(query.startDate) : undefined,
+      query.endDate ? new Date(query.endDate) : undefined,
     );
   }
 

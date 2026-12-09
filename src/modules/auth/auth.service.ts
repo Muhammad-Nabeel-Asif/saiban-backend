@@ -1,8 +1,7 @@
 import {
   BadRequestException,
-  HttpException,
-  HttpStatus,
   Injectable,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -21,14 +20,14 @@ import {
   UpdateProfileDto,
 } from './auth.dto';
 import { MailService } from '../mail/mail.service';
-import { RateLimiter } from '../../common/utils/rate-limiter.util';
 
 const FORGOT_PASSWORD_MESSAGE = 'If an account exists, a reset link has been sent.';
 const PASSWORD_UPDATED_MESSAGE = 'Password updated successfully';
+const BCRYPT_ROUNDS = 12;
 
 @Injectable()
 export class AuthService {
-  private readonly forgotPasswordLimiter = new RateLimiter();
+  private readonly logger = new Logger(AuthService.name);
 
   constructor(
     @InjectModel(User.name) private userModel: Model<User>,
@@ -44,11 +43,13 @@ export class AuthService {
       throw new UnauthorizedException('Email already exists');
     }
 
-    const hashedPassword = await bcrypt.hash(registerDto.password, 10);
+    const hashedPassword = await bcrypt.hash(registerDto.password, BCRYPT_ROUNDS);
 
     const user = new this.userModel({
-      ...registerDto,
+      name: registerDto.name,
+      email: registerDto.email,
       password: hashedPassword,
+      role: 'staff',
     });
 
     await user.save();
@@ -64,7 +65,7 @@ export class AuthService {
   async login(loginDto: LoginDto) {
     const user = await this.userModel.findOne({ email: loginDto.email });
 
-    if (!user) {
+    if (!user || !user.isActive) {
       throw new UnauthorizedException('Invalid credentials');
     }
 
@@ -82,6 +83,11 @@ export class AuthService {
     };
   }
 
+  async logout(userId: string) {
+    await this.userModel.updateOne({ _id: userId }, { $inc: { tokenVersion: 1 } }).exec();
+    return { message: 'Logged out' };
+  }
+
   async getMe(userId: string) {
     const user = await this.userModel.findById(userId);
 
@@ -92,12 +98,12 @@ export class AuthService {
     return { user: this.toUserResponse(user) };
   }
 
-  async forgotPassword(forgotPasswordDto: ForgotPasswordDto, clientIp?: string) {
-    this.assertForgotPasswordRateLimit(forgotPasswordDto.email, clientIp);
+  async forgotPassword(forgotPasswordDto: ForgotPasswordDto) {
+    this.mailService.assertConfigured();
 
     const user = await this.userModel.findOne({ email: forgotPasswordDto.email });
 
-    if (user) {
+    if (user && user.isActive) {
       const { token, hash } = this.generateResetToken();
       const expiresAt = this.getResetTokenExpiry();
 
@@ -107,7 +113,13 @@ export class AuthService {
       );
 
       const resetUrl = this.buildResetUrl(token);
-      await this.mailService.sendPasswordResetEmail(user.email, resetUrl, user.name);
+      void this.mailService
+        .sendPasswordResetEmail(user.email, resetUrl, user.name)
+        .catch((err: unknown) => {
+          this.logger.error(
+            `Failed to send password reset email: ${err instanceof Error ? err.message : 'Unknown error'}`,
+          );
+        });
     }
 
     return { message: FORGOT_PASSWORD_MESSAGE };
@@ -115,28 +127,29 @@ export class AuthService {
 
   async resetPassword(resetPasswordDto: ResetPasswordDto) {
     const tokenHash = this.hashResetToken(resetPasswordDto.token);
-    const user = await this.userModel.findOne({
-      passwordResetToken: tokenHash,
-      passwordResetExpires: { $gt: new Date() },
-    });
+    const hashedPassword = await bcrypt.hash(resetPasswordDto.password, BCRYPT_ROUNDS);
+
+    const user = await this.userModel
+      .findOneAndUpdate(
+        {
+          passwordResetToken: tokenHash,
+          passwordResetExpires: { $gt: new Date() },
+          isActive: true,
+        },
+        {
+          $set: {
+            password: hashedPassword,
+            passwordResetToken: null,
+            passwordResetExpires: null,
+          },
+          $inc: { tokenVersion: 1 },
+        },
+      )
+      .exec();
 
     if (!user) {
       throw new BadRequestException('Invalid or expired reset token');
     }
-
-    const hashedPassword = await bcrypt.hash(resetPasswordDto.password, 10);
-
-    await this.userModel.updateOne(
-      { _id: user._id },
-      {
-        $set: {
-          password: hashedPassword,
-          passwordResetToken: null,
-          passwordResetExpires: null,
-        },
-        $inc: { tokenVersion: 1 },
-      },
-    );
 
     return { message: PASSWORD_UPDATED_MESSAGE };
   }
@@ -161,7 +174,7 @@ export class AuthService {
       throw new BadRequestException('New password must be different from current password');
     }
 
-    const hashedPassword = await bcrypt.hash(changePasswordDto.newPassword, 10);
+    const hashedPassword = await bcrypt.hash(changePasswordDto.newPassword, BCRYPT_ROUNDS);
 
     const updatedUser = await this.userModel
       .findByIdAndUpdate(
@@ -198,20 +211,6 @@ export class AuthService {
     }
 
     return { user: this.toUserResponse(user) };
-  }
-
-  private assertForgotPasswordRateLimit(email: string, clientIp?: string): void {
-    const windowMs = Number(this.configService.get('FORGOT_PASSWORD_RATE_WINDOW_MS', 900_000));
-    const maxPerEmail = Number(this.configService.get('FORGOT_PASSWORD_MAX_PER_EMAIL', 3));
-    const maxPerIp = Number(this.configService.get('FORGOT_PASSWORD_MAX_PER_IP', 10));
-
-    if (!this.forgotPasswordLimiter.check(`forgot:${email}`, maxPerEmail, windowMs)) {
-      throw new HttpException('Too many requests. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
-    }
-
-    if (clientIp && !this.forgotPasswordLimiter.check(`forgot-ip:${clientIp}`, maxPerIp, windowMs)) {
-      throw new HttpException('Too many requests. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
-    }
   }
 
   private generateResetToken(): { token: string; hash: string } {

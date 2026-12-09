@@ -61,6 +61,9 @@ export class Order {
   @Prop({ required: true, min: 0 })
   grandTotal: number;
 
+  @Prop({ min: 0, default: 0 })
+  paidAmount: number;
+
   @Prop({ sparse: true })
   invoiceNumber?: string;
 

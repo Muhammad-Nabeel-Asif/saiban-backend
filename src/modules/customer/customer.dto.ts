@@ -1,10 +1,12 @@
 import {
   IsEmail,
   IsEnum,
+  IsInt,
   IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
   ValidateNested,
@@ -81,12 +83,20 @@ export class UpdateCustomerDto extends PartialType(CustomerProfileDto) {}
 
 export class CustomerQueryDto {
   @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
   page?: number = 1;
 
   @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
   limit?: number = 10;
 
   @IsOptional()
+  @IsString()
   search?: string;
 
   @IsOptional()

@@ -31,6 +31,7 @@ describe('CustomerService note', () => {
     startTransaction: jest.fn(),
     commitTransaction: jest.fn(),
     abortTransaction: jest.fn(),
+    withTransaction: jest.fn(async (fn: () => Promise<unknown>) => fn()),
     endSession: jest.fn(),
   });
 
@@ -94,7 +95,8 @@ describe('CustomerService note', () => {
       });
 
       expect(savedCustomer.save).toHaveBeenCalledWith({ session });
-      expect(session.commitTransaction).toHaveBeenCalled();
+      expect(session.withTransaction).toHaveBeenCalled();
+      expect(session.endSession).toHaveBeenCalled();
       expect(result.note).toBe('Prefers delivery after 5pm.');
     });
   });

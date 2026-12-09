@@ -11,7 +11,7 @@ export class MongoExceptionFilter implements ExceptionFilter {
       return response.status(HttpStatus.CONFLICT).json({
         statusCode: HttpStatus.CONFLICT,
         message: 'Duplicate key error',
-        field: exception.keyValue,
+        fields: Object.keys(exception.keyValue ?? {}),
       });
     }
 

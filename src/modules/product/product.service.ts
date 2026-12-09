@@ -4,6 +4,7 @@ import { Model, Types } from 'mongoose';
 import { Product } from '../../schemas/product.schema';
 import { CreateProductDto, ProductQueryDto, UpdateProductDto } from './product.dto';
 import { StockMovement } from '../../schemas/stockMovement.schema';
+import { StockMovementReason } from '../../schemas/schema.types';
 import { roundMoney } from '../../common/utils/money.util';
 import { userScopeFilter } from '../../common/utils/user-scope.util';
 
@@ -142,16 +143,72 @@ export class ProductService {
       payload.purchasePrice = roundMoney(payload.purchasePrice);
     }
 
-    const product = await this.productModel
-      .findOneAndUpdate({ _id: id, ...userScopeFilter(userId) }, payload, { returnDocument: 'after' })
-      .lean()
-      .exec();
+    if (payload.quantityInStock === undefined) {
+      const product = await this.productModel
+        .findOneAndUpdate({ _id: id, ...userScopeFilter(userId) }, payload, {
+          returnDocument: 'after',
+          runValidators: true,
+        })
+        .lean()
+        .exec();
 
-    if (!product) {
-      throw new NotFoundException('Product not found');
+      if (!product) {
+        throw new NotFoundException('Product not found');
+      }
+
+      return this.withProductNewFields(product);
     }
 
-    return this.withProductNewFields(product);
+    const session = await this.productModel.db.startSession();
+    let updatedProduct: Record<string, unknown> | undefined;
+
+    try {
+      await session.withTransaction(async () => {
+        const existing = await this.productModel
+          .findOne({ _id: id, ...userScopeFilter(userId) })
+          .session(session)
+          .lean()
+          .exec();
+
+        if (!existing) {
+          throw new NotFoundException('Product not found');
+        }
+
+        const delta = payload.quantityInStock! - (existing.quantityInStock ?? 0);
+
+        const product = await this.productModel
+          .findOneAndUpdate({ _id: id, ...userScopeFilter(userId) }, payload, {
+            returnDocument: 'after',
+            runValidators: true,
+            session,
+          })
+          .lean()
+          .exec();
+
+        if (!product) {
+          throw new NotFoundException('Product not found');
+        }
+
+        if (delta !== 0) {
+          await this.stockMovementModel.create(
+            [
+              {
+                productId: product._id,
+                quantityChange: delta,
+                reason: StockMovementReason.ADJUSTMENT,
+              },
+            ],
+            { session },
+          );
+        }
+
+        updatedProduct = this.withProductNewFields(product);
+      });
+
+      return updatedProduct!;
+    } finally {
+      await session.endSession();
+    }
   }
 
   async remove(userId: string, id: string) {

@@ -1,5 +1,6 @@
 import {
-  IsEnum,
+  ArrayMinSize,
+  IsArray,
   IsInt,
   IsMongoId,
   IsNotEmpty,
@@ -31,6 +32,8 @@ export class CreateOrderDto {
   @IsMongoId()
   customerId: string;
 
+  @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => CreateOrderItemDto)
   items: CreateOrderItemDto[];
@@ -61,7 +64,7 @@ export class OrderQueryDto {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(1000)
+  @Max(100)
   limit: number = 10;
 
   @IsOptional()
@@ -73,6 +76,6 @@ export class OrderQueryDto {
   status?: string;
 
   @IsOptional()
-  @IsString()
+  @IsMongoId()
   customerId?: string;
 }

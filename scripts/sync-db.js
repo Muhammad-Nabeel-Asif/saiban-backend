@@ -212,12 +212,30 @@ async function sanitizeStaging(uri, dbName) {
             $concat: ['user_', { $toString: '$_id' }, '@staging.local'],
           },
           phone: null,
-          resetPasswordToken: null,
+          passwordResetToken: null,
+          passwordResetExpires: null,
           refreshToken: null,
         },
       },
     ]);
     console.log(`     - users sanitized: ${res.modifiedCount}`);
+  }
+
+  const customersExists = await db.listCollections({ name: 'customers' }).hasNext();
+  if (customersExists) {
+    const res = await db.collection('customers').updateMany({}, [
+      {
+        $set: {
+          email: {
+            $concat: ['customer_', { $toString: '$_id' }, '@staging.local'],
+          },
+          phoneNumber: null,
+          streetAddress: null,
+          note: '',
+        },
+      },
+    ]);
+    console.log(`     - customers sanitized: ${res.modifiedCount}`);
   }
 
   await mongoose.disconnect();

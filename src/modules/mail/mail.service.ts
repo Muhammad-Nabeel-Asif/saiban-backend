@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as nodemailer from 'nodemailer';
 import {
@@ -30,11 +30,21 @@ export class MailService {
     });
   }
 
+  assertConfigured(): void {
+    const isProd = this.configService.get<string>('NODE_ENV') === 'production';
+    if (!this.transporter && isProd) {
+      this.logger.error('SMTP_HOST is not configured in production; cannot send password reset email.');
+      throw new ServiceUnavailableException('Email delivery is not configured');
+    }
+  }
+
   async sendPasswordResetEmail(
     to: string,
     resetUrl: string,
     userName?: string | null,
   ): Promise<void> {
+    this.assertConfigured();
+
     const from = this.configService.get<string>('SMTP_FROM', 'noreply@saiban.app');
     const subject = 'Reset your Saiban password';
     const expiryHours = Number(this.configService.get('PASSWORD_RESET_EXPIRY_HOURS', 1));
@@ -45,7 +55,7 @@ export class MailService {
 
     if (!this.transporter) {
       this.logger.warn(
-        `SMTP not configured — password reset for ${to}:\n${renderPasswordResetPlainText(emailParams)}`,
+        `SMTP not configured (non-production) — password reset for ${to}:\n${renderPasswordResetPlainText(emailParams)}`,
       );
       return;
     }

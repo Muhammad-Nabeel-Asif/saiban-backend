@@ -1,6 +1,7 @@
-import { Body, Controller, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Post, UseGuards, UseInterceptors } from '@nestjs/common';
 import { AuthGuard } from '../../guards/jwt-auth.guard';
 import { CurrentUserId } from '../../decorators/current-user.decorator';
+import { IdempotencyInterceptor } from '../../common/interceptors/idempotency.interceptor';
 import { PaymentService } from './payment.service';
 import { CreatePaymentDto } from './payment.dto';
 
@@ -10,6 +11,7 @@ export class PaymentController {
   constructor(private paymentService: PaymentService) {}
 
   @Post()
+  @UseInterceptors(IdempotencyInterceptor)
   recordPayment(@CurrentUserId() userId: string, @Body() createPaymentDto: CreatePaymentDto) {
     return this.paymentService.recordPayment(userId, createPaymentDto);
   }

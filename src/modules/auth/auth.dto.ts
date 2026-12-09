@@ -1,4 +1,4 @@
-import { IsEmail, IsNotEmpty, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { Transform } from 'class-transformer';
 
 export class LoginDto {
@@ -25,7 +25,8 @@ export class RegisterDto {
 
   @IsNotEmpty()
   @IsString()
-  @MinLength(6)
+  @MinLength(12)
+  @MaxLength(72)
   password: string;
 }
 
@@ -43,7 +44,8 @@ export class ResetPasswordDto {
 
   @IsNotEmpty()
   @IsString()
-  @MinLength(6)
+  @MinLength(12)
+  @MaxLength(72)
   password: string;
 }
 
@@ -54,7 +56,8 @@ export class ChangePasswordDto {
 
   @IsNotEmpty()
   @IsString()
-  @MinLength(6)
+  @MinLength(12)
+  @MaxLength(72)
   newPassword: string;
 }
 

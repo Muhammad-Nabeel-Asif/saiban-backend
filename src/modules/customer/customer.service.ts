@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Model, Types } from 'mongoose';
 import { LedgerEntry } from '../../schemas/ledgerEntry.schema';
@@ -144,28 +144,31 @@ export class CustomerService {
   async create(userId: string, dto: CreateCustomerDto) {
     const { balanceAdjustment, ...customerData } = dto;
     const session = await this.customerModel.db.startSession();
-    session.startTransaction();
+    let createdCustomer: any;
 
     try {
-      const customer = new this.customerModel({
-        ...customerData,
-        note: this.normalizeCustomerNote(customerData.note),
-        ...userScopeFilter(userId),
+      await session.withTransaction(async () => {
+        const customer = new this.customerModel({
+          ...customerData,
+          note: this.normalizeCustomerNote(customerData.note),
+          ...userScopeFilter(userId),
+        });
+        await customer.save({ session });
+
+        if (balanceAdjustment) {
+          await this.createBalanceAdjustment(
+            customer._id as Types.ObjectId,
+            balanceAdjustment,
+            session,
+          );
+        }
+
+        createdCustomer = this.withNormalizedNote(customer.toObject());
       });
-      await customer.save({ session });
 
-      if (balanceAdjustment) {
-        await this.createBalanceAdjustment(customer._id as Types.ObjectId, balanceAdjustment, session);
-      }
-
-      await session.commitTransaction();
-      session.endSession();
-
-      return this.withNormalizedNote(customer.toObject());
-    } catch (err) {
-      await session.abortTransaction();
-      session.endSession();
-      throw err;
+      return createdCustomer;
+    } finally {
+      await session.endSession();
     }
   }
 
@@ -273,36 +276,88 @@ export class CustomerService {
   }
 
   async remove(userId: string, id: string) {
-    const customer = await this.customerModel.findOne({ _id: id, ...userScopeFilter(userId) }).exec();
-    if (!customer) {
-      throw new NotFoundException('Customer not found');
+    const session = await this.customerModel.db.startSession();
+
+    try {
+      await session.withTransaction(async () => {
+        const customer = await this.customerModel
+          .findOne({ _id: id, ...userScopeFilter(userId) })
+          .session(session)
+          .exec();
+        if (!customer) {
+          throw new NotFoundException('Customer not found');
+        }
+
+        const customerFilter = this.buildCustomerIdFilter(id);
+        const orderCount = await this.orderModel
+          .countDocuments(customerFilter)
+          .session(session)
+          .exec();
+        if (orderCount > 0) {
+          throw new BadRequestException(
+            'Cannot delete a customer with existing orders or a non-zero balance',
+          );
+        }
+
+        const ledgerAgg = await this.ledgerModel
+          .aggregate([
+            { $match: customerFilter },
+            {
+              $group: {
+                _id: null,
+                debit: {
+                  $sum: { $cond: [{ $eq: ['$entryType', EntryType.DEBIT] }, '$amount', 0] },
+                },
+                credit: {
+                  $sum: { $cond: [{ $eq: ['$entryType', EntryType.CREDIT] }, '$amount', 0] },
+                },
+              },
+            },
+          ])
+          .session(session);
+
+        const netBalance = ledgerAgg.length
+          ? roundMoney((ledgerAgg[0].debit ?? 0) - (ledgerAgg[0].credit ?? 0))
+          : 0;
+
+        if (netBalance !== 0) {
+          throw new BadRequestException(
+            'Cannot delete a customer with existing orders or a non-zero balance',
+          );
+        }
+
+        await Promise.all([
+          this.ledgerModel.deleteMany(customerFilter).session(session).exec(),
+          this.paymentModel.deleteMany(customerFilter).session(session).exec(),
+          this.customerBalanceAdjustmentModel.deleteMany(customerFilter).session(session).exec(),
+          this.customerModel.deleteOne({ _id: id, ...userScopeFilter(userId) }).session(session).exec(),
+        ]);
+      });
+
+      return { message: 'Customer and all related records deleted successfully' };
+    } finally {
+      await session.endSession();
     }
-
-    // Delete all related records in parallel
-    await Promise.all([
-      this.orderModel.deleteMany({ customerId: id }).exec(),
-      this.ledgerModel.deleteMany({ customerId: id }).exec(),
-      this.paymentModel.deleteMany({ customerId: id }).exec(),
-      this.customerBalanceAdjustmentModel.deleteMany({ customerId: id }).exec(),
-    ]);
-
-    // Finally, delete the customer
-    await this.customerModel.findByIdAndDelete(id).exec();
-
-    return { message: 'Customer and all related records deleted successfully' };
   }
 
   async adjustBalance(userId: string, customerId: string, dto: BalanceAdjustmentDto) {
     const session = await this.customerModel.db.startSession();
-    session.startTransaction();
+    let adjustment: any;
 
     try {
-      await this.assertCustomerOwned(userId, customerId);
+      await session.withTransaction(async () => {
+        const customer = await this.customerModel
+          .findOne({ _id: customerId, ...userScopeFilter(userId) })
+          .session(session)
+          .lean()
+          .exec();
 
-      const adjustment = await this.createBalanceAdjustment(customerId, dto, session);
+        if (!customer) {
+          throw new NotFoundException('Customer not found');
+        }
 
-      await session.commitTransaction();
-      session.endSession();
+        adjustment = await this.createBalanceAdjustment(customerId, dto, session);
+      });
 
       const balance = await this.ledgerService.getCustomerBalance(userId, customerId);
 
@@ -311,10 +366,8 @@ export class CustomerService {
         adjustment,
         balance,
       };
-    } catch (err) {
-      await session.abortTransaction();
-      session.endSession();
-      throw err;
+    } finally {
+      await session.endSession();
     }
   }
 

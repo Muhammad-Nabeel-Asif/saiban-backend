@@ -48,101 +48,99 @@ export class OrderService {
 
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const session = await this.orderModel.db.startSession();
-      session.startTransaction();
+      let createdOrder: any;
 
       try {
-        const customer = await this.customerModel
-          .findOne({ _id: dto.customerId, ...userScopeFilter(userId) })
-          .session(session);
-        if (!customer) {
-          throw new NotFoundException('Customer not found');
-        }
-
-        // 1. Fetch product prices and validate stock
-        const productIds = dto.items.map((i) => i.productId);
-        const products = await this.productModel
-          .find({ _id: { $in: productIds }, ...userScopeFilter(userId) })
-          .session(session);
-
-        if (products.length !== productIds.length) {
-          throw new BadRequestException('Some products not found');
-        }
-
-        const productMap: any = new Map(products.map((p) => [p._id.toString(), p]));
-
-        // 2. Validate sufficient stock and deduct immediately
-        for (const item of dto.items) {
-          const product = productMap.get(item.productId);
-          if (product.quantityInStock < item.quantity) {
-            throw new BadRequestException(
-              `Insufficient stock for product: ${product.name}. Available: ${product.quantityInStock}, Requested: ${item.quantity}`,
-            );
+        await session.withTransaction(async () => {
+          const customer = await this.customerModel
+            .findOne({ _id: dto.customerId, ...userScopeFilter(userId) })
+            .session(session);
+          if (!customer) {
+            throw new NotFoundException('Customer not found');
           }
 
-          // Deduct stock immediately
-          product.quantityInStock -= item.quantity;
-          await product.save({ session });
-        }
+          // 1. Fetch product prices and validate stock
+          const productIds = dto.items.map((i) => i.productId);
+          const products = await this.productModel
+            .find({ _id: { $in: productIds }, ...userScopeFilter(userId) })
+            .session(session);
 
-        // 3. Build Order Items (server-authoritative pricing)
-        const items = dto.items.map((item) => {
-          const product = productMap.get(item.productId);
-          return {
-            productId: product._id,
-            quantity: item.quantity,
-            unitPrice: product.unitPrice,
-            costPrice: product.purchasePrice ?? 0, // snapshot supplier cost at order time
-            discountPercentage: item.discountPercentage ?? 0,
-            discountAmount: 0, // schema pre-hook will calculate
-            lineTotal: 0, // schema pre-hook will calculate
-            lineCost: 0, // schema pre-hook will calculate
-          };
+          if (products.length !== productIds.length) {
+            throw new BadRequestException('Some products not found');
+          }
+
+          const productMap: any = new Map(products.map((p) => [p._id.toString(), p]));
+
+          // 2. Validate sufficient stock and deduct immediately
+          for (const item of dto.items) {
+            const product = productMap.get(item.productId);
+            if (product.quantityInStock < item.quantity) {
+              throw new BadRequestException(
+                `Insufficient stock for product: ${product.name}. Available: ${product.quantityInStock}, Requested: ${item.quantity}`,
+              );
+            }
+
+            // Deduct stock immediately
+            product.quantityInStock -= item.quantity;
+            await product.save({ session });
+          }
+
+          // 3. Build Order Items (server-authoritative pricing)
+          const items = dto.items.map((item) => {
+            const product = productMap.get(item.productId);
+            return {
+              productId: product._id,
+              quantity: item.quantity,
+              unitPrice: product.unitPrice,
+              costPrice: product.purchasePrice ?? 0, // snapshot supplier cost at order time
+              discountPercentage: item.discountPercentage ?? 0,
+              discountAmount: 0, // schema pre-hook will calculate
+              lineTotal: 0, // schema pre-hook will calculate
+              lineCost: 0, // schema pre-hook will calculate
+            };
+          });
+
+          // 4. Create order with PENDING status
+          const invoiceNumber = await this.generateInvoiceNumber(userId);
+
+          const order = new this.orderModel({
+            userId: toUserObjectId(userId),
+            customerId: dto.customerId,
+            status: OrderStatus.PENDING,
+            items,
+            note: dto.note,
+            invoiceNumber,
+          });
+
+          await order.save({ session });
+
+          // 5. Create stock movement records
+          const stockMovements = items.map((item) => ({
+            productId: item.productId,
+            quantityChange: -item.quantity,
+            reason: StockMovementReason.ORDER,
+            referenceId: order._id,
+          }));
+
+          await this.stockMovementModel.insertMany(stockMovements, { session });
+
+          // 6. Create Ledger Entry (DEBIT) - customer owes this amount
+          const ledgerEntry = new this.ledgerEntryModel({
+            customerId: dto.customerId,
+            entryType: EntryType.DEBIT,
+            amount: order.grandTotal,
+            sourceType: SourceType.ORDER,
+            sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.ORDER],
+            sourceId: order._id,
+            note: dto.note ?? null,
+          });
+
+          await ledgerEntry.save({ session });
+          createdOrder = order;
         });
 
-        // 4. Create order with PENDING status
-        const invoiceNumber = await this.generateInvoiceNumber(userId);
-
-        const order = new this.orderModel({
-          userId: toUserObjectId(userId),
-          customerId: dto.customerId,
-          status: OrderStatus.PENDING,
-          items,
-          note: dto.note,
-          invoiceNumber,
-        });
-
-        await order.save({ session });
-
-        // 5. Create stock movement records
-        const stockMovements = items.map((item) => ({
-          productId: item.productId,
-          quantityChange: -item.quantity,
-          reason: StockMovementReason.ORDER,
-          referenceId: order._id,
-        }));
-
-        await this.stockMovementModel.insertMany(stockMovements, { session });
-
-        // 6. Create Ledger Entry (DEBIT) - customer owes this amount
-        const ledgerEntry = new this.ledgerEntryModel({
-          customerId: dto.customerId,
-          entryType: EntryType.DEBIT,
-          amount: order.grandTotal,
-          sourceType: SourceType.ORDER,
-          sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.ORDER],
-          sourceId: order._id,
-          note: dto.note ?? null,
-        });
-
-        await ledgerEntry.save({ session });
-
-        await session.commitTransaction();
-        await session.endSession();
-        return order;
+        return createdOrder;
       } catch (err) {
-        await session.abortTransaction();
-        await session.endSession();
-
         if (this.isDuplicateInvoiceError(err) && attempt < MAX_ATTEMPTS - 1) {
           // Self-heal: the counter is behind the real invoice numbers. Pull it
           // forward to the current max so the next attempt allocates an unused
@@ -151,6 +149,8 @@ export class OrderService {
           continue;
         }
         throw err;
+      } finally {
+        await session.endSession();
       }
     }
 
@@ -244,17 +244,27 @@ export class OrderService {
   }
 
   async confirmOrder(userId: string, orderId: string) {
-    const order = await this.orderModel.findOne({ _id: orderId, ...userScopeFilter(userId) });
-    if (!order) throw new NotFoundException('Order not found');
-    if (order.status === OrderStatus.COMPLETED)
-      throw new BadRequestException('Order already completed');
-    if (order.status === OrderStatus.CANCELLED)
-      throw new BadRequestException('Cannot confirm cancelled order');
-    if (order.status === OrderStatus.RETURNED)
-      throw new BadRequestException('Cannot confirm a returned order');
+    const order = await this.orderModel.findOneAndUpdate(
+      { _id: orderId, ...userScopeFilter(userId), status: OrderStatus.PENDING },
+      { $set: { status: OrderStatus.COMPLETED } },
+      { returnDocument: 'after' },
+    );
 
-    order.status = OrderStatus.COMPLETED;
-    await order.save();
+    if (!order) {
+      const existing = await this.orderModel
+        .findOne({ _id: orderId, ...userScopeFilter(userId) })
+        .select('status')
+        .lean()
+        .exec();
+      if (!existing) throw new NotFoundException('Order not found');
+      if (existing.status === OrderStatus.COMPLETED)
+        throw new BadRequestException('Order already completed');
+      if (existing.status === OrderStatus.CANCELLED)
+        throw new BadRequestException('Cannot confirm cancelled order');
+      if (existing.status === OrderStatus.RETURNED)
+        throw new BadRequestException('Cannot confirm a returned order');
+      throw new BadRequestException('Only pending orders can be confirmed');
+    }
 
     return {
       order,
@@ -264,146 +274,166 @@ export class OrderService {
 
   async cancelOrder(userId: string, orderId: string) {
     const session = await this.orderModel.db.startSession();
-    session.startTransaction();
+    let cancelledOrder: any;
 
     try {
-      const order = await this.orderModel.findOne({ _id: orderId, ...userScopeFilter(userId) }).session(session);
-      if (!order) throw new NotFoundException('Order not found');
-      if (order.status === OrderStatus.CANCELLED)
-        throw new BadRequestException('Order already cancelled');
-      if (order.status === OrderStatus.COMPLETED)
-        throw new BadRequestException(
-          'Cannot cancel a completed order. Use the return endpoint instead.',
+      await session.withTransaction(async () => {
+        const order = await this.orderModel.findOneAndUpdate(
+          { _id: orderId, ...userScopeFilter(userId), status: OrderStatus.PENDING },
+          { $set: { status: OrderStatus.CANCELLED } },
+          { session, returnDocument: 'after' },
         );
 
-      order.status = OrderStatus.CANCELLED;
-      await order.save({ session });
+        if (!order) {
+          const existing = await this.orderModel
+            .findOne({ _id: orderId, ...userScopeFilter(userId) })
+            .select('status')
+            .session(session)
+            .lean()
+            .exec();
+          if (!existing) throw new NotFoundException('Order not found');
+          if (existing.status === OrderStatus.CANCELLED)
+            throw new BadRequestException('Order already cancelled');
+          if (existing.status === OrderStatus.COMPLETED)
+            throw new BadRequestException(
+              'Cannot cancel a completed order. Use the return endpoint instead.',
+            );
+          if (existing.status === OrderStatus.RETURNED)
+            throw new BadRequestException('Cannot cancel a returned order');
+          throw new BadRequestException('Only pending orders can be cancelled');
+        }
 
-      // Restore stock to products
-      for (const item of order.items) {
-        await this.productModel.findByIdAndUpdate(
-          item.productId,
-          { $inc: { quantityInStock: item.quantity } },
-          { session },
-        );
-      }
+        // Restore stock to products
+        for (const item of order.items) {
+          await this.productModel.findByIdAndUpdate(
+            item.productId,
+            { $inc: { quantityInStock: item.quantity } },
+            { session },
+          );
+        }
 
-      // Create stock movement records
-      const stockReversal = order.items.map((item) => ({
-        productId: item.productId,
-        quantityChange: item.quantity,
-        reason: StockMovementReason.RETURN,
-        referenceId: order._id,
-      }));
-      await this.stockMovementModel.insertMany(stockReversal, { session });
+        // Create stock movement records
+        const stockReversal = order.items.map((item) => ({
+          productId: item.productId,
+          quantityChange: item.quantity,
+          reason: StockMovementReason.RETURN,
+          referenceId: order._id,
+        }));
+        await this.stockMovementModel.insertMany(stockReversal, { session });
 
-      // Reverse ledger (order DEBIT -> CREDIT reversal)
-      const ledgerReversal = new this.ledgerEntryModel({
-        customerId: order.customerId,
-        entryType: EntryType.CREDIT,
-        amount: order.grandTotal,
-        sourceType: SourceType.ORDER,
-        sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.ORDER],
-        sourceId: order._id,
-        note: `Order cancelled: reversal for invoice ${order.invoiceNumber ?? String(order._id)}`,
-      });
-      await ledgerReversal.save({ session });
-
-      // Reverse auto-payment if one was created at order time
-      const autoPayment = await this.paymentModel.findOne({ orderId: order._id }).session(session);
-      if (autoPayment) {
-        const paymentReversal = new this.ledgerEntryModel({
+        // Reverse ledger (order DEBIT -> CREDIT reversal)
+        const ledgerReversal = new this.ledgerEntryModel({
           customerId: order.customerId,
-          entryType: EntryType.DEBIT,
-          amount: autoPayment.amount,
-          sourceType: SourceType.PAYMENT,
-          sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.PAYMENT],
-          sourceId: autoPayment._id,
-          note: autoPayment.note ?? null,
+          entryType: EntryType.CREDIT,
+          amount: order.grandTotal,
+          sourceType: SourceType.ORDER,
+          sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.ORDER],
+          sourceId: order._id,
+          note: `Order cancelled: reversal for invoice ${order.invoiceNumber ?? String(order._id)}`,
         });
-        await paymentReversal.save({ session });
-      }
+        await ledgerReversal.save({ session });
 
-      await session.commitTransaction();
-      await session.endSession();
+        // Reverse auto-payment if one was created at order time
+        const autoPayment = await this.paymentModel.findOne({ orderId: order._id }).session(session);
+        if (autoPayment) {
+          const paymentReversal = new this.ledgerEntryModel({
+            customerId: order.customerId,
+            entryType: EntryType.DEBIT,
+            amount: autoPayment.amount,
+            sourceType: SourceType.PAYMENT,
+            sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.PAYMENT],
+            sourceId: autoPayment._id,
+            note: autoPayment.note ?? null,
+          });
+          await paymentReversal.save({ session });
+        }
 
-      return order;
-    } catch (err) {
-      await session.abortTransaction();
+        cancelledOrder = order;
+      });
+
+      return cancelledOrder;
+    } finally {
       await session.endSession();
-      throw err;
     }
   }
 
   async returnOrder(userId: string, orderId: string) {
     const session = await this.orderModel.db.startSession();
-    session.startTransaction();
+    let returnedOrder: any;
 
     try {
-      const order = await this.orderModel.findOne({ _id: orderId, ...userScopeFilter(userId) }).session(session);
-      if (!order) throw new NotFoundException('Order not found');
-      if (order.status !== OrderStatus.COMPLETED)
-        throw new BadRequestException('Only completed orders can be returned');
-
-      order.status = OrderStatus.RETURNED;
-      await order.save({ session });
-
-      // Restore stock
-      for (const item of order.items) {
-        await this.productModel.findByIdAndUpdate(
-          item.productId,
-          { $inc: { quantityInStock: item.quantity } },
-          { session },
+      await session.withTransaction(async () => {
+        const order = await this.orderModel.findOneAndUpdate(
+          { _id: orderId, ...userScopeFilter(userId), status: OrderStatus.COMPLETED },
+          { $set: { status: OrderStatus.RETURNED } },
+          { session, returnDocument: 'after' },
         );
-      }
 
-      // Create stock movement records
-      const stockReversal = order.items.map((item) => ({
-        productId: item.productId,
-        quantityChange: item.quantity,
-        reason: StockMovementReason.RETURN,
-        referenceId: order._id,
-      }));
-      await this.stockMovementModel.insertMany(stockReversal, { session });
+        if (!order) {
+          const existing = await this.orderModel
+            .findOne({ _id: orderId, ...userScopeFilter(userId) })
+            .select('status')
+            .session(session)
+            .lean()
+            .exec();
+          if (!existing) throw new NotFoundException('Order not found');
+          throw new BadRequestException('Only completed orders can be returned');
+        }
 
-      // Reverse ledger (order DEBIT -> CREDIT reversal)
-      const ledgerReversal = new this.ledgerEntryModel({
-        customerId: order.customerId,
-        entryType: EntryType.CREDIT,
-        amount: order.grandTotal,
-        sourceType: SourceType.RETURN,
-        sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.RETURN],
-        sourceId: order._id,
-        note: `Order returned: reversal for invoice ${order.invoiceNumber ?? String(order._id)}`,
-      });
-      await ledgerReversal.save({ session });
+        // Restore stock
+        for (const item of order.items) {
+          await this.productModel.findByIdAndUpdate(
+            item.productId,
+            { $inc: { quantityInStock: item.quantity } },
+            { session },
+          );
+        }
 
-      // Reverse auto-payment if one was created at order time
-      const autoPayment = await this.paymentModel.findOne({ orderId: order._id }).session(session);
-      if (autoPayment) {
-        const paymentReversal = new this.ledgerEntryModel({
+        // Create stock movement records
+        const stockReversal = order.items.map((item) => ({
+          productId: item.productId,
+          quantityChange: item.quantity,
+          reason: StockMovementReason.RETURN,
+          referenceId: order._id,
+        }));
+        await this.stockMovementModel.insertMany(stockReversal, { session });
+
+        // Reverse ledger (order DEBIT -> CREDIT reversal)
+        const ledgerReversal = new this.ledgerEntryModel({
           customerId: order.customerId,
-          entryType: EntryType.DEBIT,
-          amount: autoPayment.amount,
-          sourceType: SourceType.PAYMENT,
-          sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.PAYMENT],
-          sourceId: autoPayment._id,
-          note: autoPayment.note ?? null,
+          entryType: EntryType.CREDIT,
+          amount: order.grandTotal,
+          sourceType: SourceType.RETURN,
+          sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.RETURN],
+          sourceId: order._id,
+          note: `Order returned: reversal for invoice ${order.invoiceNumber ?? String(order._id)}`,
         });
-        await paymentReversal.save({ session });
-      }
+        await ledgerReversal.save({ session });
 
-      await session.commitTransaction();
-      await session.endSession();
+        // Reverse auto-payment if one was created at order time
+        const autoPayment = await this.paymentModel.findOne({ orderId: order._id }).session(session);
+        if (autoPayment) {
+          const paymentReversal = new this.ledgerEntryModel({
+            customerId: order.customerId,
+            entryType: EntryType.DEBIT,
+            amount: autoPayment.amount,
+            sourceType: SourceType.PAYMENT,
+            sourceModel: SOURCE_TYPE_MODEL_MAP[SourceType.PAYMENT],
+            sourceId: autoPayment._id,
+            note: autoPayment.note ?? null,
+          });
+          await paymentReversal.save({ session });
+        }
+
+        returnedOrder = order;
+      });
 
       return {
-        order,
+        order: returnedOrder,
         message: 'Order returned successfully',
       };
-    } catch (err) {
-      await session.abortTransaction();
+    } finally {
       await session.endSession();
-      throw err;
     }
   }
 

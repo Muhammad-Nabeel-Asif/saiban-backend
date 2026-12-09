@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -13,8 +12,10 @@ import {
 import { ProductService } from './product.service';
 import { CreateProductDto, ProductQueryDto, UpdateProductDto } from './product.dto';
 import { AuthGuard } from '../../guards/jwt-auth.guard';
+import { RolesGuard } from '../../guards/roles.guard';
+import { Roles } from '../../decorators/roles.decorator';
 import { CurrentUserId } from '../../decorators/current-user.decorator';
-import { Types } from 'mongoose';
+import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 
 @Controller('products')
 @UseGuards(AuthGuard)
@@ -32,26 +33,23 @@ export class ProductController {
   }
 
   @Get(':id')
-  findOne(@CurrentUserId() userId: string, @Param('id') id: string) {
-    this.validateObjectId(id);
+  findOne(@CurrentUserId() userId: string, @Param('id', ParseObjectIdPipe) id: string) {
     return this.productService.findOne(userId, id);
   }
 
   @Patch(':id')
-  update(@CurrentUserId() userId: string, @Param('id') id: string, @Body() dto: UpdateProductDto) {
-    this.validateObjectId(id);
+  update(
+    @CurrentUserId() userId: string,
+    @Param('id', ParseObjectIdPipe) id: string,
+    @Body() dto: UpdateProductDto,
+  ) {
     return this.productService.update(userId, id, dto);
   }
 
   @Delete(':id')
-  remove(@CurrentUserId() userId: string, @Param('id') id: string) {
-    this.validateObjectId(id);
+  @UseGuards(RolesGuard)
+  @Roles('admin')
+  remove(@CurrentUserId() userId: string, @Param('id', ParseObjectIdPipe) id: string) {
     return this.productService.remove(userId, id);
-  }
-
-  private validateObjectId(id: string) {
-    if (!Types.ObjectId.isValid(id)) {
-      throw new BadRequestException('Invalid product id');
-    }
   }
 }
