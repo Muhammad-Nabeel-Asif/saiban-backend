@@ -131,8 +131,8 @@ The app runs on **AWS EC2** (Ubuntu 24.04) with the following setup:
 
 | Environment | Domain | Port | PM2 Name |
 |---|---|---|---|
-| Production | `https://backend.saiban.click` | 4000 | `saiban-production` |
-| Staging | `https://staging.saiban.click` | 4001 | `saiban-staging` |
+| Production | `https://saiban-api.nabeelasif.cloud` (legacy: `backend.saiban.click`) | 4000 | `saiban-production` |
+| Staging | `https://saiban-staging-api.nabeelasif.cloud` (legacy: `staging.saiban.click`) | 4001 | `saiban-staging` |
 
 Both environments run on the same EC2 instance with separate MongoDB databases (configured via `MONGODB_URI_PROD` and `MONGODB_URI_STAGING` in `.env`). The `ecosystem.config.js` maps the correct database URI to each PM2 process.
 
@@ -223,7 +223,7 @@ pm2 status && grep "$(date -d '1 day ago' +%Y-%m-%d)" ~/saiban-backend/logs/prod
 ```
 [Bootstrap] Environment: production
 [Bootstrap] Port: 4000
-[Bootstrap] CORS Origins: https://backend.saiban.click, ...
+[Bootstrap] CORS Origins: https://saiban-api.nabeelasif.cloud, ...
 ```
 
 **Requests:**
